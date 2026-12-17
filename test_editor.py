@@ -1,138 +1,262 @@
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
+
 import numpy as np
 import soundfile as sf
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from PySide6.QtTest import QTest
-from PySide6.QtCore import Qt, QPoint
-from main import Editor, audio, DEFAULT
+from PySide6.QtCore import Qt, QPoint, QPointF
+from PySide6.QtGui import QWheelEvent
+from main import Editor, audio, STYLE, sd
 
 app = QApplication.instance() or QApplication([])
+app.setStyle('Fusion')
+app.setStyleSheet(STYLE)
 
 
 class Tests(unittest.TestCase):
     def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.path = self.root / '録音.01.wav'
+        self.original = np.linspace(-.5, .5, 96000, dtype='f').reshape(-1, 2)
+        sf.write(self.path, self.original, 48000, subtype='FLOAT')
         self.e = Editor()
-        self.e.demo()
+        self.e.load(self.path, audio.read(self.path))
         self.w = self.e.w
+        self.e.show()
+        app.processEvents()
 
-    def wait(self):
-        for _ in range(1000):
-            app.processEvents()
-            if not self.e.task:
-                return
-            QTest.qWait(10)
-        self.fail('timeout')
+    def tearDown(self):
+        self.e.edited = False
+        self.e.close()
+        self.e.deleteLater()
+        app.processEvents()
 
-    def test_edit(self):
+    def test_drag_preview_delete_export(self):
         e, w = self.e, self.w
-        original = w.x
-        w.resize(800, 200)
-        QTest.mousePress(w, Qt.LeftButton, pos=QPoint(100, 50))
-        QTest.mouseMove(w, QPoint(300, 50))
-        QTest.mouseRelease(w, Qt.LeftButton, pos=QPoint(300, 50))
-        self.assertEqual((w.a,w.b), (48000,144000))
-        e.mark()
-        e.cut.click()
-        self.assertEqual(len(w.x), 6*w.rate)
-        e.paste.click()
-        np.testing.assert_array_equal(w.x,original)
-        e.back.click()
-        e.back.click()
-        self.assertEqual(w.marks,(48000,))
-        e.keep.click()
-        self.assertEqual(len(w.x),2*w.rate)
-        e.back.click()
-        e.delete.click()
-        e.back.click()
+        a, b = w.width()//4, w.width()//2
+        QTest.mousePress(w, Qt.LeftButton, pos=QPoint(a, 50))
+        QTest.mouseMove(w, QPoint(b, 50))
+        start, end = (round(48000*i/w.width()) for i in (a,b))
+        self.assertEqual(w.stroke, (start, end))
+        QTest.mouseMove(w, QPoint(a+5, 50))
+        QTest.mouseRelease(w, Qt.LeftButton, pos=QPoint(a+5, 50))
+        expected = np.concatenate((self.original[:start], self.original[end:]))
+        np.testing.assert_array_equal(w.x, expected)
+        self.assertEqual(w.marks, ())
+        with patch('main.sd.OutputStream') as stream:
+            e.home()
+            QTest.keyClick(e, Qt.Key_Space)
+            out = np.empty((len(expected)+1, 2), dtype='f')
+            with self.assertRaises(sd.CallbackStop):
+                stream.call_args.kwargs['callback'](out, len(out), self.timing(10), None)
+            np.testing.assert_array_equal(out[:-1], expected)
+            np.testing.assert_array_equal(out[-1], 0)
+            stream.return_value.time = 10.1
+            e.stop()
+        for _ in range(4):  # stop, play, home, erase
+            e.back.click()
+        np.testing.assert_array_equal(w.x, self.original)
         e.forward.click()
-        self.assertEqual(len(w.x),6*w.rate)
+        with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(self.root)), patch.object(
+                QMessageBox, 'information') as info, patch.object(QMessageBox, 'warning') as warning:
+            for n in range(2):
+                e.split.click()
+                for _ in range(500):
+                    if not e.task:
+                        break
+                    QTest.qWait(10)
+                warning.assert_not_called()
+                self.assertEqual(info.call_count, n+1)
+        files = sorted((self.root/'録音.01_parts').glob('*.wav'))
+        self.assertEqual(len(files), 1)
+        np.testing.assert_allclose(audio.read(files[0])[0], expected, atol=2e-7)
+        np.testing.assert_array_equal(audio.read(self.path)[0], self.original)
+        self.assertTrue((self.root/'録音.01_parts_2').is_dir())
 
-    def test_export(self):
+    @staticmethod
+    def timing(when):
+        return SimpleNamespace(outputBufferDacTime=when, currentTime=when-.2)
+
+    @patch('main.sd.OutputStream')
+    def test_playhead_tracks_output_and_pause(self, stream):
         e, w = self.e, self.w
-        e.preset('宇宙通信')
-        for t in [1, 5]:
-            w.pos = w.rate*t
-            e.mark()
-        with tempfile.TemporaryDirectory() as folder, patch.object(QFileDialog,'getExistingDirectory',return_value=folder), patch.object(QMessageBox,'information'), patch.object(QMessageBox,'warning') as warn:
-            e.split.click()
-            self.wait()
-            warn.assert_not_called()
-            paths = sorted(Path(folder).glob('*/*.wav'))
-            self.assertEqual([sf.info(p).frames for p in paths], [48000,192000,144000])
-            merged = np.concatenate([sf.read(p)[0] for p in paths])
-            np.testing.assert_allclose(merged,e.cached[:,0],atol=2e-7)
-            for ext in ['flac','mp3','wav']:
-                p = Path(folder)/('テスト.'+ext)
-                audio.save(p, np.repeat(w.x,2,axis=1), w.rate)
-                self.assertEqual(audio.read(p)[0].shape, (len(w.x),2))
-                with self.assertRaises(FileExistsError):
-                    audio.save(p, w.x, w.rate)
+        w.pos = w.a = 12000
+        w.b = 24000
+        e.zoom(2)
+        e.play()
+        device = stream.return_value
+        write = stream.call_args.kwargs['callback']
+        out = np.empty((4800, 2), dtype='f')
+        write(out, len(out), self.timing(10), None)
+        np.testing.assert_array_equal(out, self.original[12000:16800])
+        write(out, len(out), self.timing(10.15), None)
+        for now, pos in [(9.95, 12000), (10.05, 14400), (10.12, 16800), (10.16, 17280)]:
+            device.time = now
+            e.tick()
+            self.assertEqual(w.pos, pos)
+        device.time = 10.2
+        e.pause()
+        self.assertEqual(w.pos, 19200)
+        self.assertEqual(e.counter.text(), '00:00.400')
+        device.abort.assert_called_once()
+        device.close.assert_called_once()
+        e.play()
+        with self.assertRaises(sd.CallbackStop):
+            stream.call_args.kwargs['callback'](out, len(out), self.timing(11), None)
+        np.testing.assert_array_equal(out, self.original[19200:24000])
+        device.time = 11.12
+        e.tick()
+        self.assertEqual(w.pos, 24000)
+        device.active = False
+        e.tick()
+        self.assertEqual(w.pos, w.a)
+        self.assertFalse(e.timer.isActive())
 
-    def test_fx(self):
-        x,r = self.w.x,self.w.rate
-        for i in [0,1,2,3,5,6]:
-            cfg=list(DEFAULT)
-            cfg[i]=4
-            y=audio.render(x,r,cfg)
-            self.assertEqual(y.shape,x.shape)
-            self.assertFalse(np.allclose(x,y))
-        t=np.arange(2*r)/r
-        x=(.3*np.sin(2*np.pi*440*t)).astype('f')[:,None]
-        for p,f,expected in [(12,0,880),(0,4,440)]:
-            y=audio.shift(x,r,p,f)
-            peak=np.argmax(abs(np.fft.rfft(y[r//2:3*r//2,0])))
-            self.assertAlmostEqual(peak,expected,delta=3)
+    def test_click_cancel_reverse(self):
+        e, w = self.e, self.w
+        a, b = QPoint(40, 60), QPoint(160, 90)
+        QTest.mouseClick(w, Qt.LeftButton, pos=b)
+        self.assertEqual(w.pos, round(48000*160/w.width()))
+        count = len(e.undo)
+        QTest.mousePress(w, Qt.LeftButton, pos=b)
+        QTest.mouseMove(w, a)
+        QTest.keyClick(e, Qt.Key_Escape)
+        QTest.mouseRelease(w, Qt.LeftButton, pos=a)
+        self.assertEqual(len(e.undo), count)
+        e.zoom(2)
+        e.pan(3000)
+        QTest.mousePress(w, Qt.LeftButton, pos=b)
+        QTest.mouseRelease(w, Qt.LeftButton, pos=a)
+        i,j = (3000+round(24000*v/w.width()) for v in (40,160))
+        np.testing.assert_array_equal(w.x, np.concatenate((self.original[:i],self.original[j:])))
+        e.back.click()
+        self.assertEqual((w.left, w.span, w.pos), (3000, 24000, round(48000*160/w.width())))
 
-    def test_feminine_voice(self):
+    def test_history_shortcuts(self):
+        e, w = self.e, self.w
+        states = [e.state()]
+        for action in (lambda: QTest.mouseClick(w, Qt.LeftButton, pos=QPoint(150, 50)),
+                       e.mark, lambda: e.choose_part(1), e.clear_selection,
+                       lambda: e.zoom(2), lambda: e.scroll.setValue(2000),
+                       e.home, e.unmark, lambda: e.fmt.setCurrentIndex(2),
+                       lambda: e.load(self.root/'other.wav', (self.original[:5000], 44100))):
+            action()
+            states.append(e.state())
+        for expected in reversed(states[:-1]):
+            QTest.keyClick(e, Qt.Key_Z, Qt.ControlModifier)
+            self.assertEqual(e.state(), expected)
+        QTest.keyClick(e, Qt.Key_Z, Qt.ControlModifier)
+        self.assertIsNone(w.x)
+        self.assertFalse(e.back.isEnabled())
+        self.assertEqual(e.part.count(), 0)
+        for expected in states:
+            QTest.keyClick(e, Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
+            self.assertEqual(e.state(), expected)
+            self.assertEqual(e.fmt.currentIndex(), expected.fmt)
+        self.assertFalse(e.forward.isEnabled())
+        e.back.click()
+        e.home()
+        self.assertTrue(e.forward.isEnabled())
+        e.zoom(2)
+        self.assertFalse(e.forward.isEnabled())
+
+    def test_grouped_scroll_and_cancel_drag(self):
+        e, w = self.e, self.w
+        e.zoom(2)
+        before = e.state()
+        e.scroll.setSliderDown(True)
+        for left in (100, 300, 1500):
+            e.scroll.setValue(left)
+        e.scroll.setSliderDown(False)
+        e.back.click()
+        self.assertEqual(e.state(), before)
+        QTest.mousePress(w, Qt.LeftButton, pos=QPoint(120, 50))
+        QTest.keyClick(e, Qt.Key_Z, Qt.ControlModifier)
+        QTest.mouseRelease(w, Qt.LeftButton, pos=QPoint(180, 50))
+        self.assertEqual(e.state(), before)
+        e.forward.click()
+        self.assertEqual(w.left, 1500)
+
+    @patch('main.sd.OutputStream')
+    def test_play_history(self, stream):
         e = self.e
-        for rate, channels in [(44100, 2), (48000, 1)]:
-            t = np.arange(rate*2)/rate
-            tone = .25*np.sin(2*np.pi*160*t) + .05*np.sin(2*np.pi*3200*t)
-            x = np.repeat(tone.astype('f')[:, None], channels, axis=1)
-            e.load(Path('voice.wav'), (x, rate))
-            for mode, steps in [('高さを維持', 0), ('ナチュラル', 4), ('明るめ', 6)]:
-                e.preset(f'女声（{mode}）')
-                result = []
-                e.processed(result.append)
-                self.wait()
-                y, = result
-                self.assertEqual(x.shape, y.shape)
-                self.assertLessEqual(np.max(np.abs(y)), 1)
-                spectrum = abs(np.fft.rfft(y[rate//2:3*rate//2, 0]))
-                self.assertAlmostEqual(np.argmax(spectrum), 160*2**(steps/12), delta=3)
-                if not steps:
-                    self.assertFalse(np.allclose(x, y))
-                    # Cancel the +3 st envelope shift to isolate the tone controls.
-                    eq = audio.feminine_voice(x, rate, 0, -3, 75)
-                    bands = abs(np.fft.rfft(eq[rate//2:3*rate//2, 0]))
-                    self.assertGreater(bands[3200]/bands[160], .25)
-            e.bypass.setChecked(True)
-            e.processed(result.append)
-            self.assertIs(result[-1], x)
-            e.preset()
-            self.assertEqual(tuple(s.value() for s in e.sliders), DEFAULT)
+        stream.return_value.time = 10
+        before = e.state()
+        e.listen_part()
+        playing = e.state()
+        e.play()
+        self.assertIsNone(e.playback)
+        e.back.click()
+        self.assertEqual(e.state(), playing)
+        e.back.click()
+        self.assertEqual(e.state(), before)
+        e.forward.click()
+        self.assertEqual(e.state(), playing)
+        e.forward.click()
+        self.assertIsNone(e.playback)
 
-    def test_voice_resonance(self):
-        rate = 48000
-        t = np.arange(rate)/rate
-        # A synthetic vowel with a resonance at 960 Hz and 120 Hz harmonics.
-        x = sum((.005+.04*np.exp(-.5*((f-960)/200)**2))*np.sin(2*np.pi*f*t)
-                for f in range(120, 5400, 120)).astype('f')[:, None]
-        y = audio.feminine_voice(x, rate, 0, 0, 75)
-        peak = np.argmax(abs(np.fft.rfft(y[:, 0])))
-        self.assertIn(peak, (1080, 1200))
-        silence = np.zeros((15, 2), dtype='f')
-        np.testing.assert_array_equal(audio.feminine_voice(silence, rate, 0, 0, 100), silence)
+    def test_boundaries(self):
+        e, w = self.e, self.w
+        for w.pos in (5000, 10000, 20000, 30000, 40000):
+            e.mark()
+        for w.a, w.b, expected in [(10000, 30000, (5000,20000)),
+                                   (0, 5000, (15000,)), (15000,23000,())]:
+            e.erase(w.a, w.b)
+            self.assertEqual(w.marks, expected)
+        e.unmark()
+        self.assertEqual(w.marks, ())
+        w.a, w.b = 0, len(w.x)
+        e.erase(w.a, w.b)
+        self.assertEqual(len(w.x), 15000)
 
-    def test_play_silence(self):
-        self.e.start_audio(np.zeros_like(self.w.x))
-        QTest.qWait(150)
-        self.e.pause()
-        self.assertGreater(self.w.pos,0)
+    def test_formats(self):
+        for fmt in ('wav','flac','mp3'):
+            folder = audio.export(self.root/f'out_{fmt}.{fmt}', self.original, 48000, (24000,))
+            files = list(folder.glob('*.'+fmt))
+            self.assertEqual(len(files), 2)
+            for f in files:
+                self.assertEqual(sf.info(f).channels, 2)
+                self.assertEqual(sf.info(f).frames, 24000)
+
+    def test_resample_with_ffmpeg(self):
+        path = self.root / '変換 テスト.wav'
+        sf.write(path, self.original[:2400, 0], 24000)
+        samples, rate = audio.read(path)
+        self.assertEqual(rate, 48000)
+        self.assertEqual(samples.shape, (4800, 2))
+        self.assertGreater(np.max(np.abs(samples)), .1)
+
+    def test_mac_bundled_ffmpeg(self):
+        with patch.object(audio, '__file__', str(self.root / 'audio_engine.py')), \
+                patch('audio_engine.sys.platform', 'darwin'), \
+                patch('audio_engine.subprocess.run') as run:
+            (self.root / 'ffmpeg').touch()
+            run.return_value = SimpleNamespace(returncode=0, stdout=b'')
+            audio.ffmpeg(['-i', 'test.wav'])
+            self.assertEqual(run.call_args.args[0][0], str(self.root / 'ffmpeg'))
+            self.assertEqual(run.call_args.kwargs['creationflags'], 0)
+
+    def test_trackpad_zoom(self):
+        def wheel(y, phase=Qt.ScrollUpdate):
+            event = QWheelEvent(QPointF(), QPointF(), QPoint(), QPoint(0, y),
+                                Qt.NoButton, Qt.NoModifier, phase, False)
+            self.w.wheelEvent(event)
+
+        wheel(0, Qt.ScrollBegin)
+        wheel(60)
+        self.assertEqual(self.w.span, 48000)
+        wheel(60)
+        wheel(0, Qt.ScrollEnd)
+        self.assertEqual(self.w.span, 24000)
+        wheel(-120)
+        self.assertEqual(self.w.span, 48000)
 
 
-if __name__=='__main__':
+if __name__ == '__main__':
     unittest.main()

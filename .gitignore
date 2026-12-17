@@ -1,0 +1,36 @@
+# Local Python environment and caches
+.deps/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+
+# PyInstaller output and packaged releases
+/build/
+/build_*/
+/dist/
+/dist_*/
+/release/
+*.exe
+*.exe.*
+*.zip
+*.app/
+*.dmg
+
+# Local secrets and signing keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+secrets.*
+
+# OS metadata
+.DS_Store
+Thumbs.db

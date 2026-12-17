@@ -1,0 +1,27 @@
+name: Build ToneCut for macOS
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r requirements.txt
+      - run: QT_QPA_PLATFORM=offscreen python3 -m unittest -v
+      - run: bash build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ToneCut-Eraser-macOS-${{ runner.arch }}
+          path: release/macos-*/*.zip
+          if-no-files-found: error
+          compression-level: 0

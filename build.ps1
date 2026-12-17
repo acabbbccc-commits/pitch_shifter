@@ -1,6 +1,5 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $env:PYTHONPATH = "$PSScriptRoot\.deps"
-$ffmpeg = (Get-Command ffmpeg.exe).Source
-python -m PyInstaller --noconfirm --windowed --onedir --name ToneCut --icon tone.ico --add-binary "$ffmpeg;." --exclude-module tkinter --exclude-module scipy --exclude-module matplotlib --exclude-module torch --log-level WARN main.py
+python -m PyInstaller --noconfirm --distpath release\synced --workpath build_split --log-level WARN ToneCut.spec
 if ($LASTEXITCODE) { throw 'Build failed' }
